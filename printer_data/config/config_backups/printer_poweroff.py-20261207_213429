@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Safely power off the printer after a print.
+
+1. Refuse if a print is running/paused or the nozzle is still hot.
+2. Arm the TP-Link HS110's own countdown timer (relay off after DELAY s).
+3. Ask Moonraker to shut down the host cleanly before the plug cuts power.
+
+Usage: printer_poweroff.py [--dry-run]
+"""
+import json
+import socket
+import struct
+import sys
+import urllib.request
+
+PLUG_IP = "192.168.1.176"   # TP-Link HS110 "Voron"
+DELAY = 90                  # seconds between host shutdown and power cut
+MAX_NOZZLE_TEMP = 50.0      # do not cut power above this (heat creep)
+MOONRAKER = "http://127.0.0.1:7125"
+
+
+def kasa(cmd):
+    """Send one command to the plug using its local (port 9999) protocol."""
+    payload = bytearray()
+    key = 171
+    for ch in json.dumps(cmd).encode():
+        key ^= ch
+        payload.append(key)
+    with socket.create_connection((PLUG_IP, 9999), timeout=5) as s:
+        s.settimeout(5)
+        s.sendall(struct.pack(">I", len(payload)) + payload)
+        data = b""
+        while len(data) < 4 or len(data) - 4 < struct.unpack(">I", data[:4])[0]:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    out = bytearray()
+    key = 171
+    for ch in data[4:]:
+        out.append(key ^ ch)
+        key = ch
+    return json.loads(out)
+
+
+def moonraker(path, method="GET"):
+    req = urllib.request.Request(MOONRAKER + path, method=method)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+def main():
+    dry_run = "--dry-run" in sys.argv
+
+    status = moonraker("/printer/objects/query?print_stats&extruder")["result"]["status"]
+    state = status["print_stats"]["state"]
+    nozzle = status["extruder"]["temperature"]
+    if state in ("printing", "paused"):
+        print(f"Auto power-off aborted: print is {state}.")
+        return 1
+    if nozzle > MAX_NOZZLE_TEMP:
+        print(f"Auto power-off aborted: nozzle {nozzle:.0f}C > {MAX_NOZZLE_TEMP:.0f}C.")
+        return 1
+
+    info = kasa({"system": {"get_sysinfo": {}}})["system"]["get_sysinfo"]
+    print(f"Plug '{info.get('alias')}' reachable, relay={info.get('relay_state')}.")
+
+    if dry_run:
+        print(f"Dry run OK: would arm {DELAY}s countdown and shut down the host.")
+        return 0
+
+    kasa({"count_down": {"delete_all_rules": {}}})
+    res = kasa({"count_down": {"add_rule": {
+        "enable": 1, "delay": DELAY, "act": 0, "name": "klipper_poweroff"}}})
+    if res.get("count_down", {}).get("add_rule", {}).get("err_code") != 0:
+        # Without the timer the plug would stay on with a dead host: stop here.
+        print(f"Auto power-off aborted: plug refused countdown: {res}")
+        return 1
+
+    print(f"Plug will switch off in {DELAY}s. Shutting down host now.")
+    sys.stdout.flush()
+    moonraker("/machine/shutdown", method="POST")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
